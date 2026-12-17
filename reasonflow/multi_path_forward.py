@@ -1,23 +1,43 @@
-import torch
-import torch.nn as nn
-from typing import Optional, Union, Tuple, List
-from einops import rearrange
-from transformers import PreTrainedModel, PreTrainedTokenizer, TextStreamer
-from transformers.modeling_outputs import CausalLMOutputWithPast
-from transformers.cache_utils import Cache
-from transformers.generation.utils import (
-    LogitsProcessorList,
-    GenerationMixin,
-    GenerationConfig,
-)
-from dataclasses import dataclass
-from dataclasses import field
-
+import math
 import warnings
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+
+import torch
+from transformers.cache_utils import Cache
+from transformers.modeling_outputs import CausalLMOutputWithPast
+
+from .generation.cache import crop_cache, get_cache_seq_length
 
 warnings.filterwarnings("ignore")
 
-from .utils import has_eos, truncate_output_to_eos
+
+@dataclass
+class ReasonFlowOutput(CausalLMOutputWithPast):
+    """CausalLMOutputWithPast extended with actual last-layer hidden states and optional debug metadata."""
+
+    last_hidden_state: Optional[torch.FloatTensor] = None
+    metadata: Optional[Dict[str, Any]] = None
+
+
+def _get_noise_generator(
+    model: torch.nn.Module,
+    device: torch.device,
+    random_seed_base: int,
+) -> torch.Generator:
+    """Return a persistent per-(device, seed) generator to avoid per-token generator construction."""
+    gen_cache = getattr(model, "_reasonflow_noise_generators", None)
+    if gen_cache is None:
+        gen_cache = {}
+        model._reasonflow_noise_generators = gen_cache
+
+    key = (device, int(random_seed_base))
+    gen = gen_cache.get(key)
+    if gen is None:
+        gen = torch.Generator(device=device)
+        gen.manual_seed(int(random_seed_base))
+        gen_cache[key] = gen
+    return gen
 
 
 def multiple_path_with_noise_inference(
@@ -31,47 +51,32 @@ def multiple_path_with_noise_inference(
     output_hidden_states: Optional[bool] = None,
     return_dict: Optional[bool] = None,
     cache_position: Optional[torch.LongTensor] = None,
-    thinker_ids: list[int] = [0],
+    thinker_ids: Union[Sequence[int], torch.Tensor] = (0,),
     num_of_thoughts: int = 3,
     acceptance_threshold: float = 0.5,
-    temperatures: Optional[torch.Tensor] = [0.7, 1.3],
+    temperatures: Optional[Union[Sequence[float], torch.Tensor]] = None,
     use_tokens: bool = True,
-    noise_scale: float = 1.0,  # Controls the scale of random noise
-    random_seed_base: int = 3407,  # Base seed for randomization
+    noise_scale: float = 1.0,
+    random_seed_base: int = 3407,
     use_early_stopping: bool = False,
     early_stopping_threshold: float = 0.1,
     diversity_penalty: float = 0.0,
     debug: bool = False,
-) -> Union[Tuple, CausalLMOutputWithPast]:
+) -> Union[Tuple, ReasonFlowOutput]:
+    """Perform multi-path speculative thought inference in raw logit space.
+
+    Key invariants:
+      * Only the last hidden position ``[:, -1:, :]`` is projected through ``lm_head``.
+      * Returned ``logits`` are raw logits (never pre-softmaxed) of exact shape
+        ``[batch_size, actual_thoughts, vocab_size]``, so ``logits[:, 0:1, :]`` is
+        always the next-token distribution even when ``num_of_thoughts == 1`` or
+        early stopping triggers.
+      * ``past_key_values`` is cropped back to the accepted ``j == 0`` sequence
+        length so speculative thought steps ``j > 0`` never pollute a mutable
+        ``DynamicCache``.
+      * ``last_hidden_state`` carries the actual last-layer hidden representation
+        ``[batch_size, hidden_dim]`` for downstream diversity scoring.
     """
-    Perform multiple path inference through the model, allowing for separate thinker paths.
-
-    Args:
-        input_ids (torch.LongTensor): The model input IDs.
-        attention_mask (Optional[torch.Tensor]): Attention mask.
-        position_ids (Optional[torch.LongTensor]): Position IDs.
-        past_key_values (Optional[Union[Cache, List[torch.FloatTensor]]]): Past key values.
-        use_cache (Optional[bool]): Whether to use cache.
-        output_attentions (Optional[bool]): Whether to output attentions.
-        output_hidden_states (Optional[bool]): Whether to output hidden states.
-        return_dict (Optional[bool]): Whether to return a dictionary.
-        cache_position (Optional[torch.LongTensor]): Cache position.
-        thinker_ids (list[int]): List of thinker IDs.
-        num_of_thoughts (int): Number of thoughts.
-        acceptance_threshold (float): Acceptance threshold. Defines the threshold for swapping the probabilities of the top two tokens.
-        temperatures (Optional[torch.Tensor]): Temperatures tensor. Defines the temperature for the top two tokens.
-        use_tokens (bool): Whether to use tokens (True) or internal thoughts (hidden states, False) during thought generation. Default is True.
-        noise_scale (float): Controls the scale of random noise.
-        random_seed_base (int): Base seed for randomization.
-        use_early_stopping (bool): Whether to use early stopping.
-        early_stopping_threshold (float): Threshold for early stopping.
-        diversity_penalty (float): Penalty to encourage diversity among paths.
-        debug (bool): Whether to output debugging information.
-
-    Returns:
-        Union[Tuple, CausalLMOutputWithPast]: Model outputs.
-    """
-
     output_attentions = (
         output_attentions
         if output_attentions is not None
@@ -85,179 +90,254 @@ def multiple_path_with_noise_inference(
     return_dict = (
         return_dict if return_dict is not None else self.config.use_return_dict
     )
+    if use_cache is None:
+        use_cache = getattr(self.config, "use_cache", True)
 
-    num_of_thoughts = max(1, num_of_thoughts)
+    num_of_thoughts = max(1, int(num_of_thoughts))
+    if temperatures is None:
+        temperatures = (0.7, 1.3)
 
-    logits = None
-    input_embs = []
+    batch_size = input_ids.shape[0]
+    device = input_ids.device
 
-    first_past_key_values = None
-
-    with torch.inference_mode():
-        # Optimized embedding initialization - compute embeddings in a batch
-        base_embeds = self.model.embed_tokens(input_ids[0])  # Only embed once
-        
-        # Preallocate tensor for all embeddings to avoid multiple allocations
-        batch_size = input_ids.shape[0]
-        embed_dim = base_embeds.shape[-1]
-        seq_len = base_embeds.shape[0]
-        all_embeds = torch.empty(
-            (batch_size, seq_len, embed_dim), 
-            device=input_ids.device, 
-            dtype=base_embeds.dtype
-        )
-        
-        # First thinker gets the original embeddings
-        all_embeds[0] = base_embeds
-        
-        # Optimized noise application for remaining thinkers
-        if batch_size > 1:
-            # Create noise for all other thinkers at once (more efficient)
-            for i in range(1, batch_size):
-                gen = torch.Generator(device=input_ids.device)
-                gen.manual_seed(random_seed_base + int(i * 1e3))  # Increment seed per thinker
-                
-                # Apply scaled noise directly to the embeddings (avoid copies)
-                all_embeds[i] = base_embeds * (1.0 + torch.rand(
-                    base_embeds.shape, 
-                    device=input_ids.device,
+    with torch.no_grad():
+        # Compute embeddings once and apply vectorized noise with a single persistent generator
+        if batch_size == 1:
+            input_embs = self.model.embed_tokens(input_ids)
+        else:
+            base_embeds = self.model.embed_tokens(input_ids[:1])  # [1, S, D]
+            seq_len, embed_dim = base_embeds.shape[1], base_embeds.shape[2]
+            if noise_scale == 0.0:
+                input_embs = base_embeds.expand(batch_size, seq_len, embed_dim).contiguous()
+            else:
+                gen = _get_noise_generator(self, device, random_seed_base)
+                input_embs = torch.empty(
+                    (batch_size, seq_len, embed_dim),
+                    device=device,
+                    dtype=base_embeds.dtype,
+                )
+                input_embs[0] = base_embeds[0]
+                torch.rand(
+                    (batch_size - 1, seq_len, embed_dim),
+                    device=device,
+                    dtype=base_embeds.dtype,
                     generator=gen,
-                ) * noise_scale)
-        
-        input_embs = all_embeds
+                    out=input_embs[1:],
+                )
+                input_embs[1:].mul_(noise_scale).add_(1.0).mul_(base_embeds)
 
-        hidden_states = None
+        # Pre-extend attention mask once for all thought steps (zero per-thought torch.cat)
+        if attention_mask is not None:
+            base_mask_len = attention_mask.shape[1]
+            if num_of_thoughts > 1:
+                thought_ones = torch.ones(
+                    (batch_size, num_of_thoughts - 1),
+                    device=attention_mask.device,
+                    dtype=attention_mask.dtype,
+                )
+                extended_attention_mask = torch.cat([attention_mask, thought_ones], dim=1)
+            else:
+                extended_attention_mask = attention_mask
+        else:
+            base_mask_len = 0
+            extended_attention_mask = None
+
+        cur_cache_position = cache_position
+        cur_position_ids = position_ids
+
+        thought_logits: Optional[torch.Tensor] = None
+        actual_thoughts = 0
+        accepted_cache_len: Optional[int] = None
+        next_embeds: Optional[torch.Tensor] = None
+        last_hidden: Optional[torch.Tensor] = None
+        step_logits: Optional[torch.Tensor] = None
+        outputs = None
 
         for j in range(num_of_thoughts):
+            step_attention_mask = (
+                extended_attention_mask[:, : base_mask_len + j]
+                if extended_attention_mask is not None
+                else None
+            )
+
             outputs = self.model(
                 input_ids=None,
-                attention_mask=attention_mask,
-                position_ids=position_ids,
+                attention_mask=step_attention_mask,
+                position_ids=cur_position_ids,
                 past_key_values=past_key_values,
-                inputs_embeds=input_embs if j == 0 else hidden_states,
+                inputs_embeds=input_embs if j == 0 else next_embeds,
                 use_cache=use_cache,
                 output_attentions=output_attentions,
                 output_hidden_states=output_hidden_states,
                 return_dict=True,
-                cache_position=cache_position,
+                cache_position=cur_cache_position,
             )
 
-            hidden_states = outputs["last_hidden_state"]
+            # Slice ONLY the final sequence position before lm_head ([B, 1, D])
+            last_hidden = outputs["last_hidden_state"][:, -1:, :]
 
-            hidden_states_dtype = hidden_states.dtype
+            if use_cache:
+                past_key_values = outputs["past_key_values"]
+                if j == 0 and past_key_values is not None:
+                    accepted_cache_len = get_cache_seq_length(past_key_values)
+            else:
+                past_key_values = None
 
-            past_key_values = outputs["past_key_values"] if use_cache else None
+            # Project only the last position to raw logits in float32 ([B, 1, V])
+            step_logits = self.lm_head(last_hidden).float()
 
-            if first_past_key_values is None and use_cache:
-                first_past_key_values = past_key_values
+            # Vectorized top-k perturbation at j == 0 in raw logit space (zero GPU-CPU syncs)
+            if j == 0 and batch_size > 1:
+                vocab_size = step_logits.shape[-1]
+                if isinstance(thinker_ids, torch.Tensor):
+                    thinker_ranks = thinker_ids.to(device=device, dtype=torch.long)
+                    max_k = min(batch_size, vocab_size)
+                else:
+                    thinker_list = list(thinker_ids)
+                    thinker_ranks = torch.tensor(thinker_list, device=device, dtype=torch.long)
+                    max_rank = max(thinker_list) if thinker_list else 0
+                    max_k = min(max(batch_size, max_rank + 1), vocab_size)
 
-            hidden_states = self.lm_head(hidden_states)
+                if max_k >= 2:
+                    thinker_ranks = thinker_ranks.clamp(min=0, max=max_k - 1)
+                    logits_2d = step_logits[:, 0, :]  # [B, V]
 
-            hidden_states = hidden_states.softmax(dim=-1).to(hidden_states_dtype)
+                    topk_vals, topk_idx = torch.topk(
+                        logits_2d, k=max_k, dim=-1, largest=True, sorted=True
+                    )
+                    rank_col = thinker_ranks.unsqueeze(1)  # [B, 1]
 
-            if j == 0:
-                for thinker_id in thinker_ids:
+                    l0 = topk_vals[:, 0]
+                    idx0 = topk_idx[:, 0]
+                    lr = topk_vals.gather(1, rank_col).squeeze(1)
+                    idxr = topk_idx.gather(1, rank_col).squeeze(1)
 
-                    dtype_ = hidden_states.dtype
+                    is_non_primary = thinker_ranks > 0
+                    # Exact probability ratio p(idxr) / p(idx0) = exp(lr - l0)
+                    prob_ratio = torch.exp((lr - l0).clamp(min=-80.0, max=80.0))
+                    swap_mask = is_non_primary & (prob_ratio > acceptance_threshold)
+                    scale_mask = is_non_primary & (~swap_mask)
 
-                    if thinker_id == 0:
-                        continue
+                    t0 = max(float(temperatures[0]), 1e-6)
+                    t1 = max(float(temperatures[1]), 1e-6)
+                    log_t0 = math.log(t0)
+                    log_t1 = math.log(t1)
 
-                    max_token = (
-                        hidden_states[thinker_id]
-                        .topk(thinker_id + 1, dim=-1, largest=True, sorted=True)
-                        .indices
-                    ).view(-1)
-
-                    # Swap the probabilities of the top two tokens, where the first token is the max token and the second token is the Jth max token
-                    prob = hidden_states[thinker_id, ..., -1:, max_token[-1]]
-
-                    prob_ration = (
-                        prob / hidden_states[thinker_id, ..., -1:, max_token[0]]
+                    new_l0 = torch.where(
+                        swap_mask, lr, torch.where(scale_mask, l0 + log_t0, l0)
+                    )
+                    new_lr = torch.where(
+                        swap_mask, l0, torch.where(scale_mask, lr + log_t1, lr)
                     )
 
-                    if prob_ration > acceptance_threshold:
-                        hidden_states[thinker_id, ..., -1:, max_token[-1]] = (
-                            hidden_states[thinker_id, ..., -1:, max_token[0]]
-                        )
-                        hidden_states[thinker_id, ..., -1:, max_token[0]] = prob
-                    else:
-                        hidden_states[
-                            thinker_id, ..., -1:, max_token[-1]
-                        ] *= temperatures[1]
-                        hidden_states[
-                            thinker_id, ..., -1:, max_token[0]
-                        ] *= temperatures[0]
+                    logits_2d = logits_2d.scatter(1, idx0.unsqueeze(1), new_l0.unsqueeze(1))
+                    logits_2d = logits_2d.scatter(1, idxr.unsqueeze(1), new_lr.unsqueeze(1))
+                    step_logits = logits_2d.unsqueeze(1)
 
-            if logits is None:
-                logits = hidden_states.float()
-            else:
-                logits = torch.cat([logits, hidden_states[:, -1:, :].float()], dim=1)
+            # Preallocate thought-step logits buffer on first iteration
+            if thought_logits is None:
+                thought_logits = torch.empty(
+                    (batch_size, num_of_thoughts, step_logits.shape[-1]),
+                    device=step_logits.device,
+                    dtype=torch.float32,
+                )
+            thought_logits[:, j, :] = step_logits[:, 0, :]
+            actual_thoughts = j + 1
 
-            # Token selection and output processing - optimized for performance
-            if use_tokens:
-                # Faster token determination and embedding in one step
-                with torch.no_grad():  # Explicitly mark no grad for inference
-                    token_indices = hidden_states[:, -1:, :].argmax(dim=-1)
-                    hidden_states = self.model.embed_tokens(token_indices)
-            else:
-                with torch.no_grad():  # Ensure no gradients for maximum speed
-                    hidden_states = torch.matmul(hidden_states[:, -1:, :], self.lm_head.weight.data)
-                    # Optimized projection and normalization
-                    if hasattr(self, "non_normalized_hidden_states") and self.non_normalized_hidden_states["tensor"].size(0) > 0:
-                        try:
-                            # Direct non-normalized hidden states access with prefetch
-                            device = hidden_states.device
-                            dtype = hidden_states.dtype
-                            
-                            non_norm_hs = self.non_normalized_hidden_states["tensor"][:, -1:, :]
-                            non_norm_hs = non_norm_hs.to(device=device, dtype=dtype, non_blocking=True)
-                            
-                            # Vectorized normalization - faster variance calculation
-                            epsilon = self.model.norm.variance_epsilon
-                            norm_weight = self.model.norm.weight
-                            
-                            # Fused operation for better performance
-                            variance = torch.var(non_norm_hs, dim=-1, keepdim=True, unbiased=False) + epsilon
-                            scale = norm_weight * torch.rsqrt(variance)
-                            hidden_states = non_norm_hs * scale
-                        except Exception:
-                            pass
-
-            if cache_position is not None:
-                cache_position = cache_position[..., -1:] + 1
-
-            if position_ids is not None:
-                position_ids = position_ids[..., -1:] + 1
-
-            if use_early_stopping and j > 1:
-                path_variance = torch.var(hidden_states, dim=0).mean()
+            # Optional early stopping when thinker hidden states have converged
+            if (
+                use_early_stopping
+                and j >= 1
+                and j < num_of_thoughts - 1
+                and batch_size > 1
+            ):
+                path_variance = torch.var(last_hidden.float(), dim=0, unbiased=False).mean()
                 if path_variance < early_stopping_threshold:
                     break
 
-        if diversity_penalty > 0:
-            similarity_matrix = torch.matmul(hidden_states, hidden_states.transpose(-1, -2))
-            diversity_loss = similarity_matrix.sum() * diversity_penalty
-            logits -= diversity_loss
+            # Prepare next thought token/hidden-state input only if another step remains
+            if j < num_of_thoughts - 1:
+                if use_tokens:
+                    token_indices = step_logits[:, 0, :].argmax(dim=-1, keepdim=True)
+                    next_embeds = self.model.embed_tokens(token_indices)
+                else:
+                    probs = torch.softmax(step_logits, dim=-1).to(self.lm_head.weight.dtype)
+                    next_embeds = torch.matmul(probs, self.lm_head.weight.data)
+                    if (
+                        hasattr(self, "non_normalized_hidden_states")
+                        and self.non_normalized_hidden_states["tensor"].size(0) > 0
+                    ):
+                        try:
+                            non_norm_hs = self.non_normalized_hidden_states["tensor"][:, -1:, :]
+                            non_norm_hs = non_norm_hs.to(
+                                device=next_embeds.device,
+                                dtype=next_embeds.dtype,
+                                non_blocking=True,
+                            )
+                            epsilon = self.model.norm.variance_epsilon
+                            norm_weight = self.model.norm.weight
+                            variance = (
+                                torch.var(non_norm_hs, dim=-1, keepdim=True, unbiased=False)
+                                + epsilon
+                            )
+                            scale = norm_weight * torch.rsqrt(variance)
+                            next_embeds = non_norm_hs * scale
+                        except Exception:
+                            pass
 
+                if cur_cache_position is not None:
+                    cur_cache_position = cur_cache_position[..., -1:] + 1
+                if cur_position_ids is not None:
+                    cur_position_ids = cur_position_ids[..., -1:] + 1
+
+        # Trim thought_logits view if early stopping triggered
+        thought_logits = thought_logits[:, :actual_thoughts, :]
+
+        # Crop mutable KV cache back to accepted j == 0 length so speculative thoughts never pollute it
+        if (
+            use_cache
+            and past_key_values is not None
+            and accepted_cache_len is not None
+            and actual_thoughts > 1
+        ):
+            past_key_values = crop_cache(past_key_values, accepted_cache_len)
+
+        final_hidden_state = last_hidden[:, -1, :]  # [B, D]
+
+        if diversity_penalty > 0.0 and batch_size > 1:
+            hs_2d = final_hidden_state.float()
+            similarity_matrix = torch.matmul(hs_2d, hs_2d.transpose(-1, -2))
+            diversity_loss = similarity_matrix.mean() * diversity_penalty
+            thought_logits = thought_logits - diversity_loss
+
+        path_stats = None
         if debug:
+            top_tokens = step_logits[:, 0, :].argmax(dim=-1).float()
+            probs = torch.softmax(step_logits[:, 0, :], dim=-1)
             path_stats = {
-                "token_diversity": torch.var(hidden_states.argmax(dim=-1), dim=0).mean().item(),
-                "probability_confidence": hidden_states.max(dim=-1)[0].mean().item(),
+                "token_diversity": (
+                    torch.var(top_tokens, dim=0, unbiased=False).mean().item()
+                    if batch_size > 1
+                    else 0.0
+                ),
+                "probability_confidence": probs.max(dim=-1).values.mean().item(),
+                "actual_thoughts": actual_thoughts,
             }
-            return CausalLMOutputWithPast(
-                loss=None,
-                logits=logits,
-                past_key_values=first_past_key_values,
-                hidden_states=outputs.hidden_states,
-                attentions=outputs.attentions,
-                metadata=path_stats,
+
+        if not return_dict:
+            return (
+                thought_logits,
+                past_key_values,
+                outputs.hidden_states,
+                outputs.attentions,
             )
 
-        return CausalLMOutputWithPast(
+        return ReasonFlowOutput(
             loss=None,
-            logits=logits,
-            past_key_values=first_past_key_values,
+            logits=thought_logits,
+            past_key_values=past_key_values,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
+            last_hidden_state=final_hidden_state,
+            metadata=path_stats,
         )

@@ -4,30 +4,38 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ReasonFlow"
-version = "1.0.0"
-description = "Multi-path generation with ReasonFlow."
+version = "1.1.0"
+description = "Multi-path generation with ReasonFlow (HuggingFace & vLLM plugin)."
 authors = [{ name = "Mariusz Kurman", email = "mariusz.kurman@gmail.com" }]
 readme = "README.md"
-requires-python = ">=3.7"
+requires-python = ">=3.10"
 classifiers = [
-    "Programming Language :: Python :: 3.7",
-    "Programming Language :: Python :: 3.8",
-    "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
 ]
 dependencies = [
-    "transformers==4.46.2",
-    "torch==2.5.1",
-    "jupyter==1.1.1",
-    "einops==0.3.2",
-    "dataclasses",
-    "numpy==1.26.0",
+    "transformers>=4.46.0",
+    "torch>=2.1.0",
+    "numpy>=1.24.0",
 ]
 
 [project.optional-dependencies]
+vllm = ["vllm>=0.8.0"]
 dev = ["pytest"]
+
+[project.scripts]
+reasonflow-serve = "reasonflow.vllm_plugin.cli:main"
+
+[project.entry-points."vllm.logits_processors"]
+reasonflow = "reasonflow.vllm_plugin.logits_processor:ReasonFlowLogitsProcessor"
+
+[project.entry-points."vllm.endpoint_plugins"]
+reasonflow = "reasonflow.vllm_plugin.endpoint:ReasonFlowEndpointPlugin"
 
 [tool.setuptools.packages.find]
 where = ["."]
+include = ["reasonflow*"]
